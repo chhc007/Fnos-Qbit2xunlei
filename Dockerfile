@@ -6,7 +6,7 @@ WORKDIR /app
 # tini 作为 PID 1 负责回收孤儿进程（Playwright 启动的 chromium 等），
 # 否则孤儿进程会累积成僵尸并最终顶满容器 PID 上限。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget gnupg tini \
+    wget gnupg tini libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir requests websockets playwright
