@@ -80,6 +80,10 @@ CHECK_INTERVAL = config.getint("general", "CHECK_INTERVAL", fallback=30)
 TARGET_LABEL = config.get("general", "TARGET_LABEL", fallback="迅雷")
 DELETE_FILES = config.getboolean("general", "DELETE_FILES", fallback=False)
 MAX_CONCURRENT = config.getint("general", "MAX_CONCURRENT", fallback=3)
+# 任务失败后的冷却时间（分钟）：冷却期内跳过该任务（避免反复刷同一个失败任务），
+# 过期后自动解除，允许重新尝试（例如死种后来恢复了元数据）。
+FAILED_COOLDOWN_MINUTES = config.getint("general", "FAILED_COOLDOWN_MINUTES", fallback=15)
+FAILED_COOLDOWN = FAILED_COOLDOWN_MINUTES * 60  # 秒
 
 # 速度比较参数
 SPEED_CHECK_DURATION = config.getint("general", "SPEED_CHECK_DURATION", fallback=60)
@@ -139,6 +143,7 @@ if MAX_CONCURRENT_TASKS > 0:
              f"最长等待 {QUEUE_MAX_WAIT_MINUTES}min）")
 else:
     log.info("  并发限制: 不限制")
+log.info(f"  失败冷却: {FAILED_COOLDOWN_MINUTES} 分钟")
 log.info(f"  调试模式: {'开启' if DEBUG else '关闭'}")
 log.info(f"  任务读取: {TASK_SOURCE}")
 
@@ -229,6 +234,82 @@ class QBitClient:
 
 
 # ============ 工具函数 ============
+
+def tag_tokens(tags) -> set:
+    """
+    把 qBit 返回的 tags 字符串（逗号分隔）拆成去空白后的集合。
+
+    qBit 的 tags 是 "迅雷, 电影, 4K" 这种形式；直接 `"迅雷" in tags`
+    是子串匹配，「迅雷失败」会被误判成带「迅雷」标签，必须按 token 精确比较。
+    """
+    if not tags:
+        return set()
+    return {tok.strip() for tok in str(tags).split(",") if tok.strip()}
+
+
+def has_tag(tags, tag: str) -> bool:
+    """精确判断任务是否带某个标签（不做子串匹配）"""
+    return tag in tag_tokens(tags)
+
+
+def has_xunlei_tag(tags, target_label=None) -> bool:
+    """
+    任务是否带「迅雷系」标签：迅雷 / 迅雷失败 / 迅雷解析失败 / 迅雷异常。
+
+    这些任务由转存流程自己管理，不能被 0 速度清理误删。
+    """
+    label = TARGET_LABEL if target_label is None else target_label
+    if not label:
+        return False
+    return any(tok == label or tok.startswith(label) for tok in tag_tokens(tags))
+
+
+TAG_FAILED = "迅雷失败"
+TAG_PARSE_FAILED = "迅雷解析失败"
+TAG_ABNORMAL = "迅雷异常"
+
+
+def failure_tag_for(kind: str) -> str:
+    """失败类别 → qBit 失败标签。解析失败（死种/元数据缺失）单独标记，便于区分。"""
+    return TAG_PARSE_FAILED if kind == "parse" else TAG_FAILED
+
+
+def mark_failed(failed: dict, hash_: str, now=None):
+    """记录失败时间戳（hash → 失败时刻），用于冷却判断"""
+    failed[hash_] = time.time() if now is None else now
+
+
+def in_failed_cooldown(failed: dict, hash_: str, now=None) -> bool:
+    """
+    判断 hash 是否仍在失败冷却期内。
+
+    冷却期内返回 True（跳过）；冷却过期则移除记录并返回 False（允许重试）。
+    """
+    ts = failed.get(hash_)
+    if ts is None:
+        return False
+    if now is None:
+        now = time.time()
+    if now - ts < FAILED_COOLDOWN:
+        return True
+    failed.pop(hash_, None)
+    return False
+
+
+def record_failure(qbit, failed: dict, hash_: str, kind: str = "",
+                   now=None) -> str:
+    """
+    记录任务失败：进入冷却 + 摘「迅雷」标签 + 打失败标签。
+
+    返回打上的失败标签。凭据异常（XunleiAuthError）不应走到这里。
+    """
+    tag = failure_tag_for(kind)
+    mark_failed(failed, hash_, now=now)
+    qbit.remove_tag(hash_, TARGET_LABEL)
+    qbit.add_tag(hash_, tag)
+    log.warning(f"任务标记失败: {tag}（原因类别: {kind or 'unknown'}）")
+    return tag
+
 
 def generate_magnet(hash_: str, name: str, trackers: list = None) -> str:
     name_encoded = urllib.parse.quote(name)
@@ -449,6 +530,13 @@ class ZeroSpeedMonitor:
             self.tracking.pop(key, None)
             return False
 
+        # 带迅雷系标签的任务（迅雷/迅雷失败/迅雷解析失败/迅雷异常）由转存流程自己
+        # 管理，不参与 0 速度清理（否则失败冷却/重试期间会被连种子带文件删掉）；
+        # 同时清掉该 hash 可能残留的旧计时。
+        if has_xunlei_tag(t.get("tags", "")):
+            self.tracking.pop(key, None)
+            return False
+
         state = t.get("state", "")
         if state not in ("downloading", "stalledDL", "metaDL"):
             self.tracking.pop(key, None)
@@ -554,8 +642,8 @@ def main():
 
     # 正在处理的任务
     processing = set()
-    # 已失败的任务
-    failed = set()
+    # 失败冷却表：{hash: 失败时间戳}，冷却过期后自动移出、允许重试
+    failed = {}
     # 0速度监控器
     zero_monitor = ZeroSpeedMonitor(ZERO_SPEED_TIMEOUT, xunlei=xunlei)
 
@@ -571,6 +659,10 @@ def main():
                     hash_ = t["hash"]
                     state = t.get("state", "")
                     if state in ("downloading", "stalledDL", "metaDL"):
+                        # 带迅雷系标签的任务交给转存流程，不参与 0 速度清理
+                        if has_xunlei_tag(t.get("tags", "")):
+                            zero_monitor.tracking.pop(f"qbit:{hash_}", None)
+                            continue
                         if hash_ not in processing:
                             zero_monitor.check_qbit(qbit, hash_, t["name"])
 
@@ -602,11 +694,14 @@ def main():
             for t in torrents:
                 PROCESS_STATES = ["downloading", "stalledDL", "metaDL"]
 
-                if TARGET_LABEL not in t.get("tags", ""):
+                if not has_tag(t.get("tags", ""), TARGET_LABEL):
                     continue
                 if t.get("state") not in PROCESS_STATES:
                     continue
-                if t["hash"] in processing or t["hash"] in failed:
+                if t["hash"] in processing:
+                    continue
+                if in_failed_cooldown(failed, t["hash"]):
+                    log.debug(f"失败冷却中，跳过: {t['name']} ({t['hash'][:8]}...)")
                     continue
 
                 log.info(f"\n{'='*60}")
@@ -638,10 +733,9 @@ def main():
                 # 标记为处理中
                 processing.add(t["hash"])
 
-                # 凭证检查：如果过期则刷新（_api_* 也会在失效时自动自愈）
-                if not xunlei._test_auth():
-                    log.warning("凭证已过期，刷新中...")
-                    xunlei.init()
+                # 不再每次任务都 _test_auth()/init() 重登：
+                # _api_get/_api_post 在 pan_auth 失效时会自动 _relogin() 并重试一次，
+                # 正常任务处理不应触发完整重登。
 
                 try:
                     # ====== Step 0: 预检查 qBit 速度 ======
@@ -672,6 +766,8 @@ def main():
                             try:
                                 cur = xunlei.list_tasks("all")
                                 active = count_active_xunlei_tasks(cur)
+                            except XunleiAuthError:
+                                raise
                             except Exception as e:
                                 log.warning(f"查询迅雷并发占用失败: {e}，直接尝试提交")
                                 break
@@ -696,10 +792,10 @@ def main():
                     result = xunlei.add_download(magnet, name=t["name"], target_dir=target_dir)
 
                     if not result:
-                        log.error("迅雷任务创建失败")
-                        failed.add(t["hash"])
-                        qbit.remove_tag(t["hash"], TARGET_LABEL)
-                        qbit.add_tag(t["hash"], "迅雷失败")
+                        kind = getattr(xunlei, "last_error_kind", "") or ""
+                        log.error(f"迅雷任务创建失败（类别: {kind or 'unknown'}）")
+                        # 解析失败（死种/元数据缺失）单独打标签，区别于文件过滤/接口失败
+                        record_failure(qbit, failed, t["hash"], kind)
                         continue
 
                     log.info("迅雷任务已提交")
@@ -721,9 +817,7 @@ def main():
 
                         if phase in ("PHASE_TYPE_ERROR", "PHASE_TYPE_FAIL"):
                             log.warning(f"迅雷任务失败: {phase}")
-                            failed.add(t["hash"])
-                            qbit.remove_tag(t["hash"], TARGET_LABEL)
-                            qbit.add_tag(t["hash"], "迅雷失败")
+                            record_failure(qbit, failed, t["hash"])
                             continue
 
                         if phase == "PHASE_TYPE_COMPLETE":
@@ -743,15 +837,11 @@ def main():
                                 matched = find_xunlei_task(xl_all, t["hash"], t["name"])
                                 if not matched:
                                     log.warning("排队任务消失，按失败处理")
-                                    failed.add(t["hash"])
-                                    qbit.remove_tag(t["hash"], TARGET_LABEL)
-                                    qbit.add_tag(t["hash"], "迅雷异常")
+                                    record_failure(qbit, failed, t["hash"])
                                     break
                                 if matched.get("phase") in ("PHASE_TYPE_ERROR", "PHASE_TYPE_FAIL"):
                                     log.warning(f"迅雷任务失败: {matched.get('phase')}")
-                                    failed.add(t["hash"])
-                                    qbit.remove_tag(t["hash"], TARGET_LABEL)
-                                    qbit.add_tag(t["hash"], "迅雷失败")
+                                    record_failure(qbit, failed, t["hash"])
                                     break
                                 if matched.get("phase") == "PHASE_TYPE_COMPLETE":
                                     log.info("迅雷任务已完成，删除 qBit 任务")
@@ -798,6 +888,8 @@ def main():
                                 xl_speed = get_task_speed(matched)
                                 xl_phase = matched.get("phase", "")
                                 xl_queued = is_task_queued(matched)
+                        except XunleiAuthError:
+                            raise
                         except Exception as e:
                             log.debug(f"查询迅雷状态异常: {e}")
 
@@ -816,9 +908,7 @@ def main():
 
                         if xl_phase in ("PHASE_TYPE_ERROR", "PHASE_TYPE_FAIL"):
                             log.warning(f"迅雷任务失败: {xl_phase}")
-                            failed.add(t["hash"])
-                            qbit.remove_tag(t["hash"], TARGET_LABEL)
-                            qbit.add_tag(t["hash"], "迅雷失败")
+                            record_failure(qbit, failed, t["hash"])
                             break
 
                         if xl_phase == "PHASE_TYPE_COMPLETE":
@@ -856,11 +946,13 @@ def main():
                             qbit.remove_tag(t["hash"], TARGET_LABEL)
                             qbit.add_tag(t["hash"], "qBit更快")
 
+                except XunleiAuthError as e:
+                    # 凭据异常是暂时性的：不写失败冷却、不摘标签，下一轮自动重试
+                    log.warning(f"迅雷凭据失效: {e}（已尝试自动刷新，保留标签下轮重试）")
+
                 except Exception as e:
                     log.error(f"处理异常: {e}")
-                    failed.add(t["hash"])
-                    qbit.remove_tag(t["hash"], TARGET_LABEL)
-                    qbit.add_tag(t["hash"], "迅雷异常")
+                    record_failure(qbit, failed, t["hash"])
 
                 finally:
                     processing.discard(t["hash"])

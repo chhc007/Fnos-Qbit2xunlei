@@ -24,6 +24,8 @@ XUNLEI_BASE_PATH =
 CHECK_INTERVAL = 10
 TARGET_LABEL = 迅雷
 DELETE_FILES = false
+# 任务失败后的冷却时间（分钟）：冷却期内跳过该任务，过期后允许重试
+FAILED_COOLDOWN_MINUTES = 15
 
 # --- 预检查：先看 qBit 速度，够快就不转迅雷 ---
 # 发现带迅雷标签的任务后，等待这段时间观察 qBit 速度（秒）

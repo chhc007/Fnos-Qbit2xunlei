@@ -46,6 +46,10 @@ class XunleiDownloader:
         # 仅作用于视频；字幕/nfo 等小文件不受影响
         self.min_video_size_mb = float(min_video_size_mb or 0)
 
+        # 最近一次 add_download 失败的类别："parse"（链接解析失败/死种）、
+        # "filter"（文件过滤后无合格文件）、"api"（其它接口错误）、""（成功）
+        self.last_error_kind: str = ""
+
         self.base_url = f"http://{nas_host}:{nas_port}"
         self.xunlei_base = f"{self.base_url}/cgi/ThirdParty/xunlei/index.cgi"
 
@@ -481,6 +485,9 @@ class XunleiDownloader:
         try:
             data = self._api_post("/drive/v1/resource/list",
                                   {"urls": url, "page_size": 2000})
+        except XunleiAuthError:
+            # 凭据问题不是链接问题，交上层处理（不应被判为解析失败）
+            raise
         except Exception as e:
             log.error(f"解析链接失败: {e}")
             return None
@@ -699,27 +706,47 @@ class XunleiDownloader:
         返回: "ok" 或 None
         """
         log.info(f"添加下载任务(API): {url[:60]}...")
+        # 重置失败类别（调用方失败后读取 self.last_error_kind）
+        self.last_error_kind = ""
 
         # TASK_SOURCE=playwright 时保留旧的浏览器实现（兜底用）
         if self.task_source == "playwright":
-            return self._add_download_playwright(url, name, target_dir)
+            r = self._add_download_playwright(url, name, target_dir)
+            if not r:
+                self.last_error_kind = "api"
+            return r
 
         if not self.target:
             self.target = self._resolve_device_target()
         if not self.target:
             log.error("缺少迅雷设备标识(target)，无法创建任务")
+            self.last_error_kind = "api"
             return None
 
         # --- Step 1: 解析链接 ---
         parsed = self.parse_url(url)
         if not parsed:
+            # 链接解析不出任何资源（无效链接 / 被迅雷拒绝 / 接口异常）
+            self.last_error_kind = "parse"
             return None
         flat = self.flatten_resources(parsed["resources"])
         files = [n for n in flat if not self._is_dir_node(n)]
 
+        # --- Step 1.5: 解析结果有效性（死种/元数据缺失）---
+        # 迅雷对死种/元数据缺失的链接会返回 1 个占位文件且 meta.error 非空，
+        # 形如 "406:E_BT_FILE_NOT_EXIST"。这种情况是「解析失败」，不是文件过滤失败。
+        parse_errors = [str((n.get("meta") or {}).get("error")) for n in flat
+                        if (n.get("meta") or {}).get("error")]
+        if parse_errors:
+            self.last_error_kind = "parse"
+            log.error("迅雷解析失败（链接元数据缺失/死种）: "
+                      + "; ".join(parse_errors[:3]))
+            return None
+
         # --- Step 2: 文件过滤 ---
         indices = self.select_file_indices(flat)
         if indices is None:
+            self.last_error_kind = "filter"
             return None
 
         # --- Step 3: 下载目录 ---
@@ -784,8 +811,11 @@ class XunleiDownloader:
 
         try:
             resp = self._api_post("/drive/v1/task", body)
+        except XunleiAuthError:
+            raise
         except Exception as e:
             log.error(f"创建任务失败: {e}")
+            self.last_error_kind = "api"
             return None
 
         if self.debug:
@@ -798,6 +828,7 @@ class XunleiDownloader:
             log.info(f"迅雷任务创建成功: id={task_id}")
             return task_id or "ok"
         log.error(f"迅雷任务创建被拒绝: {json.dumps(resp, ensure_ascii=False)[:300]}")
+        self.last_error_kind = "api"
         return None
 
     def _add_download_playwright(self, url: str, name: str = "",
